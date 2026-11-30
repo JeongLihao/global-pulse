@@ -1,0 +1,491 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+from datetime import datetime, timezone
+from typing import Any
+import feedparser
+import httpx
+
+from ..config import settings
+from ..models import (
+    ArcLink,
+    DashboardResponse,
+    HotspotItem,
+    HotspotPoint,
+    MarketTicker,
+    SatelliteNode,
+    SatelliteRelatedRegion,
+)
+from .geo_data import FINANCE_CENTERS, TECH_REGION_KEYWORDS, TREND_REGIONS
+from .translator import translate_and_summarize
+
+logger = logging.getLogger(__name__)
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    )
+}
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+async def _fetch_google_trend_region(
+    client: httpx.AsyncClient, region_cfg: dict[str, Any]
+) -> HotspotPoint | None:
+    code = region_cfg["code"]
+    url = f"https://trends.google.com/trending/rss?geo={code}"
+    try:
+        resp = await client.get(url, timeout=8.0)
+        resp.raise_for_status()
+        feed = feedparser.parse(resp.text)
+        entries = feed.entries[:6]
+        if not entries:
+            return None
+        items: list[HotspotItem] = []
+        for idx, entry in enumerate(entries):
+            traffic = getattr(entry, "ht_approx_traffic", "") or ""
+            items.append(
+                HotspotItem(
+                    title=entry.get("title", "未知热词"),
+                    summary=f"搜索热度 {traffic}".strip() if traffic else "Google Trends 实时热搜",
+                    url=entry.get("link", f"https://trends.google.com/trending?geo={code}"),
+                    source=f"Google Trends ({code})",
+                    heat=max(55.0, 96.0 - idx * 7.0),
+                    published_at=entry.get("published", ""),
+                )
+            )
+        return HotspotPoint(
+            id=f"trend-{code.lower()}",
+            category="trends",
+            region=region_cfg["region"],
+            country_code=code,
+            lat=region_cfg["lat"],
+            lng=region_cfg["lng"],
+            heat=items[0].heat,
+            headline=items[0].title,
+            summary=f"{region_cfg['region']} 实时热搜 Top {len(items)}",
+            items=items,
+        )
+    except Exception as exc:
+        logger.debug("Google Trends %s 拉取失败: %s", code, exc)
+        return None
+
+
+async def _fetch_cn_trends(client: httpx.AsyncClient) -> HotspotPoint:
+    """尝试获取国内热搜（百度热搜接口），失败时回退内置热点"""
+    url = "https://top.baidu.com/api/board?platform=wise&tab=realtime"
+    try:
+        resp = await client.get(url, timeout=6.0)
+        resp.raise_for_status()
+        data = resp.json()
+        cards = data.get("data", {}).get("cards", [])
+        raw_list = cards[0].get("content", []) if cards else []
+        items: list[HotspotItem] = []
+        for idx, entry in enumerate(raw_list[:6]):
+            word = entry.get("word") or entry.get("query") or ""
+            if not word:
+                continue
+            items.append(
+                HotspotItem(
+                    title=word,
+                    summary=entry.get("desc", "")[:80] or "实时热榜焦点",
+                    url=entry.get("url", "https://top.baidu.com/board?tab=realtime"),
+                    source="百度热搜",
+                    heat=max(60.0, 98.0 - idx * 6.0),
+                )
+            )
+        if items:
+            return HotspotPoint(
+                id="trend-cn",
+                category="trends",
+                region="中国 · 北京",
+                country_code="CN",
+                lat=39.9042,
+                lng=116.4074,
+                heat=items[0].heat,
+                headline=items[0].title,
+                summary=f"中国实时热榜 Top {len(items)}",
+                items=items,
+            )
+    except Exception as exc:
+        logger.debug("国内热搜拉取失败，使用兜底: %s", exc)
+
+    return HotspotPoint(
+        id="trend-cn",
+        category="trends",
+        region="中国 · 北京",
+        country_code="CN",
+        lat=39.9042,
+        lng=116.4074,
+        heat=92.0,
+        headline="国产 AI 大模型开源生态持续升温",
+        summary="国内全网热榜焦点（离线缓存示例）",
+        items=[
+            HotspotItem(
+                title="国产 AI 大模型开源生态持续升温",
+                summary="开发者社区与端侧推理部署成为讨论焦点",
+                url="https://top.baidu.com/board?tab=realtime",
+                source="国内热榜",
+                heat=92.0,
+            ),
+            HotspotItem(
+                title="新能源汽车出海与智能驾驶新进展",
+                summary="多款新车型开启全球交付与 OTA 升级",
+                url="https://top.baidu.com/board?tab=realtime",
+                source="国内热榜",
+                heat=84.0,
+            ),
+        ],
+    )
+
+
+def _fallback_trends() -> list[HotspotPoint]:
+    samples = [
+        ("US", "美国", 38.9072, -77.0369, "AI Infrastructure & Tech Earnings", 95.0),
+        ("JP", "日本", 35.6762, 139.6503, "日銀金融政策と円相場動向", 88.0),
+        ("GB", "英国", 51.5074, -0.1278, "London Tech Week & FinTech", 82.0),
+        ("DE", "德国", 52.5200, 13.4050, "European Energy & Auto Transition", 78.0),
+        ("KR", "韩国", 37.5665, 126.9780, "HBM 메모리 반도체 수요 급증", 86.0),
+        ("SG", "新加坡", 1.3521, 103.8198, "ASEAN Digital Finance Hub", 76.0),
+    ]
+    return [
+        HotspotPoint(
+            id=f"trend-{c.lower()}",
+            category="trends",
+            region=r,
+            country_code=c,
+            lat=lat,
+            lng=lng,
+            heat=h,
+            headline=title,
+            summary=f"{r} 地区热搜焦点",
+            items=[HotspotItem(title=title, summary="区域实时热门趋势", source="Trends", heat=h)],
+        )
+        for c, r, lat, lng, title, h in samples
+    ]
+
+
+async def _fetch_yahoo_quote(client: httpx.AsyncClient, symbol: str) -> tuple[float, float] | None:
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range=2d"
+    try:
+        resp = await client.get(url, timeout=7.0)
+        resp.raise_for_status()
+        meta = resp.json()["chart"]["result"][0]["meta"]
+        price = float(meta.get("regularMarketPrice", 0))
+        prev = float(meta.get("chartPreviousClose") or meta.get("previousClose") or price)
+        if price <= 0:
+            return None
+        pct = ((price - prev) / prev * 100.0) if prev else 0.0
+        return price, round(pct, 2)
+    except Exception as exc:
+        logger.debug("Yahoo 行情 %s 获取失败: %s", symbol, exc)
+        return None
+
+
+async def _fetch_finance(client: httpx.AsyncClient) -> tuple[list[HotspotPoint], list[MarketTicker]]:
+    extra_symbols = [
+        {"symbol": "GC=F", "name": "COMEX 黄金", "region_id": "fin-ny", "lat": 40.7128, "lng": -74.0060},
+        {"symbol": "CL=F", "name": "WTI 原油", "region_id": "fin-ny", "lat": 40.7128, "lng": -74.0060},
+        {"symbol": "BTC-USD", "name": "比特币 BTC", "region_id": "fin-sg", "lat": 1.2800, "lng": 103.8510},
+    ]
+
+    fallback_quotes = {
+        "^GSPC": (5980.42, 0.64),
+        "^IXIC": (19120.15, 1.12),
+        "^FTSE": (8290.80, -0.21),
+        "^GDAXI": (19450.30, 0.45),
+        "^N225": (38620.50, 0.88),
+        "^HSI": (19480.20, -0.36),
+        "000001.SS": (3320.45, 0.52),
+        "^STI": (3740.10, 0.19),
+        "GC=F": (2645.80, 0.75),
+        "CL=F": (69.40, -0.58),
+        "BTC-USD": (96420.00, 2.34),
+    }
+
+    all_symbols = [c["symbol"] for c in FINANCE_CENTERS] + [e["symbol"] for e in extra_symbols]
+    results = await asyncio.gather(*[_fetch_yahoo_quote(client, s) for s in all_symbols])
+    quote_map: dict[str, tuple[float, float]] = {}
+    for sym, res in zip(all_symbols, results):
+        quote_map[sym] = res if res is not None else fallback_quotes[sym]
+
+    points: list[HotspotPoint] = []
+    tickers: list[MarketTicker] = []
+
+    for center in FINANCE_CENTERS:
+        price, pct = quote_map[center["symbol"]]
+        sign = "+" if pct >= 0 else ""
+        heat = min(100.0, 55.0 + abs(pct) * 18.0)
+        points.append(
+            HotspotPoint(
+                id=center["id"],
+                category="finance",
+                region=center["region"],
+                country_code=center["country_code"],
+                lat=center["lat"],
+                lng=center["lng"],
+                heat=heat,
+                change_pct=pct,
+                headline=f"{center['name']} {price:,.2f} ({sign}{pct:.2f}%)",
+                summary=f"{center['region']} 核心市场实时波动指标",
+                items=[
+                    HotspotItem(
+                        title=f"{center['name']} 最新点位：{price:,.2f}",
+                        summary=f"日内涨跌幅：{sign}{pct:.2f}%",
+                        url=f"https://finance.yahoo.com/quote/{center['symbol']}",
+                        source="全球金融行情",
+                        heat=heat,
+                    )
+                ],
+            )
+        )
+        tickers.append(
+            MarketTicker(
+                symbol=center["symbol"],
+                name=center["name"],
+                price=f"{price:,.2f}",
+                change_pct=pct,
+                region_id=center["id"],
+                lat=center["lat"],
+                lng=center["lng"],
+            )
+        )
+
+    for extra in extra_symbols:
+        price, pct = quote_map[extra["symbol"]]
+        tickers.append(
+            MarketTicker(
+                symbol=extra["symbol"],
+                name=extra["name"],
+                price=f"{price:,.2f}",
+                change_pct=pct,
+                region_id=extra["region_id"],
+                lat=extra["lat"],
+                lng=extra["lng"],
+            )
+        )
+
+    return points, tickers
+
+
+def _match_tech_regions(title: str) -> list[SatelliteRelatedRegion]:
+    lower = title.lower()
+    matched: list[SatelliteRelatedRegion] = []
+    for keywords, info in TECH_REGION_KEYWORDS:
+        if any(kw in lower for kw in keywords):
+            matched.append(SatelliteRelatedRegion(**info))
+    if not matched:
+        matched = [
+            SatelliteRelatedRegion(region="美国 · 硅谷", lat=37.3875, lng=-122.0575, role="全球科技中心"),
+            SatelliteRelatedRegion(region="英国 · 伦敦", lat=51.5074, lng=-0.1278, role="欧洲科技枢纽"),
+        ]
+    elif len(matched) == 1:
+        # 补充一个跨洋联动节点，让飞线更有全球感
+        first = matched[0]
+        if first.lng < 0:
+            matched.append(SatelliteRelatedRegion(region="中国 · 北京/深圳", lat=39.9042, lng=116.4074, role="亚太生态联动"))
+        else:
+            matched.append(SatelliteRelatedRegion(region="美国 · 硅谷", lat=37.3875, lng=-122.0575, role="北美技术联动"))
+    return matched[:3]
+
+
+def _extract_short_tag(title: str, idx: int) -> str:
+    for kw in [
+        "OpenAI", "Claude", "Anthropic", "NVIDIA", "Apple", "Google",
+        "GitHub", "Linux", "Rust", "AI", "TSMC", "DeepSeek", "Python",
+        "Meta", "Tesla", "Microsoft", "AWS", "Docker", "Kubernetes", "LLM",
+    ]:
+        if kw.lower() in title.lower():
+            return kw
+    # 从标题中提取有意义的前 2 个词作为简短卫星标签
+    stop = {"show", "hn:", "tell", "ask", "the", "a", "an", "for", "of", "in", "to", "with", "and", "is", "are", "how", "why", "what"}
+    words = [w.strip(".,:;!?()[]\"'") for w in title.split()]
+    meaningful = [w for w in words if w and w.lower() not in stop]
+    if meaningful:
+        short = " ".join(meaningful[:2])
+        return short[:14] + ("…" if len(short) > 14 else "")
+    return title[:12] + ("…" if len(title) > 12 else "")
+
+
+async def _fetch_tech_satellites(
+    client: httpx.AsyncClient,
+) -> tuple[list[SatelliteNode], list[HotspotPoint], list[ArcLink]]:
+    hn_items: list[dict[str, Any]] = []
+    try:
+        top_resp = await client.get("https://hacker-news.firebaseio.com/v0/topstories.json", timeout=7.0)
+        top_resp.raise_for_status()
+        ids = top_resp.json()[:9]
+
+        async def get_story(sid: int) -> dict[str, Any] | None:
+            r = await client.get(f"https://hacker-news.firebaseio.com/v0/item/{sid}.json", timeout=6.0)
+            return r.json() if r.status_code == 200 else None
+
+        stories = await asyncio.gather(*[get_story(sid) for sid in ids])
+        hn_items = [s for s in stories if s and s.get("title")]
+    except Exception as exc:
+        logger.debug("Hacker News 拉取失败，使用兜底: %s", exc)
+
+    if not hn_items:
+        hn_items = [
+            {"id": 1, "title": "OpenAI & Anthropic Next-Gen Reasoning Agents", "score": 520, "url": "https://news.ycombinator.com"},
+            {"id": 2, "title": "NVIDIA Blackwell & TSMC Packaging Capacity Surge", "score": 440, "url": "https://news.ycombinator.com"},
+            {"id": 3, "title": "DeepSeek Open-Weight Inference Optimization on Edge", "score": 390, "url": "https://news.ycombinator.com"},
+            {"id": 4, "title": "GitHub Copilot & Rust Systems Tooling Milestone", "score": 340, "url": "https://news.ycombinator.com"},
+            {"id": 5, "title": "ASML High-NA EUV Lithography Roadmap Update", "score": 310, "url": "https://news.ycombinator.com"},
+            {"id": 6, "title": "Google DeepMind Robotics Foundation Model", "score": 290, "url": "https://news.ycombinator.com"},
+        ]
+
+    satellites: list[SatelliteNode] = []
+    arcs: list[ArcLink] = []
+    total = len(hn_items)
+
+    for idx, story in enumerate(hn_items):
+        title = story["title"]
+        regions = _match_tech_regions(title)
+        primary = regions[0]
+        score = float(story.get("score", 180))
+        heat = min(99.0, 65.0 + score / 15.0)
+        sat_id = f"sat-{story.get('id', idx)}"
+        orbit_idx = idx % 3
+        phase = (2 * math.pi / max(1, (total + 2) // 3)) * (idx // 3) + orbit_idx * 0.9
+
+        satellites.append(
+            SatelliteNode(
+                id=sat_id,
+                category="tech",
+                tag=_extract_short_tag(title, idx),
+                title=title,
+                summary=f"Hacker News 热度 {int(score)} · 联动 {len(regions)} 个全球科技枢纽",
+                url=story.get("url") or f"https://news.ycombinator.com/item?id={story.get('id', '')}",
+                source="Hacker News",
+                heat=round(heat, 1),
+                orbit_index=orbit_idx,
+                phase=round(phase, 3),
+                primary_lat=primary.lat,
+                primary_lng=primary.lng,
+                primary_region=primary.region,
+                related_regions=regions,
+            )
+        )
+
+        for r_idx, rel in enumerate(regions[1:]):
+            arcs.append(
+                ArcLink(
+                    id=f"arc-{sat_id}-{r_idx}",
+                    source_id=sat_id,
+                    from_lat=primary.lat,
+                    from_lng=primary.lng,
+                    to_lat=rel.lat,
+                    to_lng=rel.lng,
+                    category="tech",
+                    label=title[:40],
+                )
+            )
+
+    # 地面科技中心聚合点
+    tech_hubs = [
+        HotspotPoint(
+            id="tech-sv",
+            category="tech",
+            region="美国 · 硅谷",
+            country_code="US",
+            lat=37.3875,
+            lng=-122.0575,
+            heat=94.0,
+            headline=satellites[0].title if satellites else "AI & Cloud Computing",
+            summary="全球 AI 模型与芯片架构核心策源地",
+            items=[
+                HotspotItem(title=s.title, summary=s.summary, url=s.url, source=s.source, heat=s.heat)
+                for s in satellites[:3]
+            ],
+        ),
+        HotspotPoint(
+            id="tech-sz",
+            category="tech",
+            region="中国 · 粤港澳/北京",
+            country_code="CN",
+            lat=23.45,
+            lng=113.26,
+            heat=90.0,
+            headline="端侧 AI 硬件与开源大模型快速迭代",
+            summary="亚太智能硬件供应链与开源社区重心",
+            items=[
+                HotspotItem(
+                    title="开源模型本地化推理与量化部署方案",
+                    summary="消费级设备端侧推理性能持续突破",
+                    url="https://github.com/trending",
+                    source="GitHub Trending",
+                    heat=90.0,
+                )
+            ],
+        ),
+        HotspotPoint(
+            id="tech-tw",
+            category="tech",
+            region="中国台湾 · 新竹",
+            country_code="TW",
+            lat=24.7820,
+            lng=120.9967,
+            heat=88.0,
+            headline="先进制程与 CoWoS 封装产能追踪",
+            summary="全球高性能 AI 算力芯片制造核心",
+            items=[
+                HotspotItem(
+                    title="AI 加速器先进封装供应链动态",
+                    summary="影响北美与全球数据中心算力交付节奏",
+                    url="https://news.ycombinator.com",
+                    source="供应链情报",
+                    heat=88.0,
+                )
+            ],
+        ),
+    ]
+
+    return satellites, tech_hubs, arcs
+
+
+async def fetch_dashboard_data() -> DashboardResponse:
+    """并发抓取三大板块数据，并在需要时调用 AI 翻译"""
+    async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True) as client:
+        trend_tasks = [_fetch_google_trend_region(client, r) for r in TREND_REGIONS]
+        cn_task = _fetch_cn_trends(client)
+        finance_task = _fetch_finance(client)
+        tech_task = _fetch_tech_satellites(client)
+
+        trend_results = await asyncio.gather(*trend_tasks)
+        cn_trend, (finance_points, tickers), (satellites, tech_hubs, arcs) = await asyncio.gather(
+            cn_task, finance_task, tech_task
+        )
+
+    trends_points = [p for p in trend_results if p is not None]
+    if len(trends_points) < 3:
+        trends_points = _fallback_trends()
+    trends_points.append(cn_trend)
+
+    # 可选 AI 翻译：优先翻译外围科技卫星与部分外文热搜标题
+    ai_enabled = bool(settings.ai_api_key)
+    if ai_enabled and satellites:
+        titles = [s.title for s in satellites]
+        translated = await translate_and_summarize(titles)
+        if translated:
+            for sat, tr in zip(satellites, translated):
+                if tr.get("title_zh"):
+                    sat.title = tr["title_zh"]
+                if tr.get("summary_zh"):
+                    sat.summary = tr["summary_zh"]
+
+    all_hotspots = trends_points + finance_points + tech_hubs
+    return DashboardResponse(
+        updated_at=_now_iso(),
+        ai_enabled=ai_enabled,
+        hotspots=all_hotspots,
+        satellites=satellites,
+        arcs=arcs,
+        tickers=tickers,
+    )

@@ -1,0 +1,19 @@
+# OS & Editor
+.DS_Store
+.vscode/
+.idea/
+
+# Python Backend
+backend/.venv/
+backend/__pycache__/
+**/__pycache__/
+*.py[cod]
+backend/.env
+backend/data/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+*.local
