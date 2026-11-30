@@ -86,8 +86,16 @@ async def _fetch_cn_trends(client: httpx.AsyncClient) -> HotspotPoint:
         data = resp.json()
         cards = data.get("data", {}).get("cards", [])
         raw_list = cards[0].get("content", []) if cards else []
+        # 接口现在多套了一层：cards[0].content[0].content 才是真正的热搜列表
+        if raw_list and isinstance(raw_list[0], dict) and isinstance(raw_list[0].get("content"), list):
+            raw_list = raw_list[0]["content"]
+        # 跳过置顶条目，只保留真实热搜
+        raw_list = [e for e in raw_list if isinstance(e, dict) and not e.get("isTop")]
         items: list[HotspotItem] = []
-        for idx, entry in enumerate(raw_list[:6]):
+        for entry in raw_list:
+            if len(items) >= 6:
+                break
+            idx = len(items)
             word = entry.get("word") or entry.get("query") or ""
             if not word:
                 continue
