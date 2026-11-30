@@ -1,6 +1,17 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { Building2, ExternalLink, MapPin, Navigation, Orbit, X } from "lucide-react";
-import type { SatelliteRelatedRegion, SelectionState } from "../types";
+import type { Freshness, SatelliteRelatedRegion, SelectionState } from "../types";
+import { FRESHNESS_BADGE, freshnessHint } from "../utils/freshness";
+
+function FreshnessNotice({ freshness, asOf }: { freshness?: Freshness; asOf?: string }) {
+  const hint = freshnessHint(freshness, asOf);
+  if (!hint || !freshness || freshness === "live") return null;
+  return (
+    <p className={`mt-1 rounded-lg border px-2 py-1 text-[11px] leading-snug ${FRESHNESS_BADGE[freshness]}`}>
+      {hint}
+    </p>
+  );
+}
 
 interface DetailDrawerProps {
   selection: SelectionState;
@@ -57,6 +68,7 @@ export function DetailDrawer({
                     <span className="truncate">{selection.data.region}</span>
                   </h2>
                   <p className="text-xs text-slate-400">{selection.data.summary}</p>
+                  <FreshnessNotice freshness={selection.data.freshness} asOf={selection.data.as_of} />
                 </div>
                 <button
                   onClick={onClose}
@@ -132,6 +144,7 @@ export function DetailDrawer({
                     {selection.data.title}
                   </h2>
                   <p className="text-xs text-slate-400">{selection.data.summary}</p>
+                  <FreshnessNotice freshness={selection.data.freshness} asOf={selection.data.as_of} />
                 </div>
                 <button
                   onClick={onClose}

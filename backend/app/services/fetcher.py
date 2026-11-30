@@ -71,6 +71,7 @@ async def _fetch_google_trend_region(
             headline=items[0].title,
             summary=f"{region_cfg['region']} 实时热搜 Top {len(items)}",
             items=items,
+            as_of=_now_iso(),
         )
     except Exception as exc:
         logger.debug("Google Trends %s 拉取失败: %s", code, exc)
@@ -120,6 +121,7 @@ async def _fetch_cn_trends(client: httpx.AsyncClient) -> HotspotPoint:
                 headline=items[0].title,
                 summary=f"中国实时热榜 Top {len(items)}",
                 items=items,
+                as_of=_now_iso(),
             )
     except Exception as exc:
         logger.debug("国内热搜拉取失败，使用兜底: %s", exc)
@@ -133,7 +135,8 @@ async def _fetch_cn_trends(client: httpx.AsyncClient) -> HotspotPoint:
         lng=116.4074,
         heat=92.0,
         headline="国产 AI 大模型开源生态持续升温",
-        summary="国内全网热榜焦点（离线缓存示例）",
+        summary="国内全网热榜焦点（内置示例）",
+        freshness="sample",
         items=[
             HotspotItem(
                 title="国产 AI 大模型开源生态持续升温",
@@ -154,6 +157,7 @@ async def _fetch_cn_trends(client: httpx.AsyncClient) -> HotspotPoint:
 
 
 def _fallback_trends() -> list[HotspotPoint]:
+    """全部 Google Trends 都失败且没有上次数据时的内置示例"""
     samples = [
         ("US", "美国", 38.9072, -77.0369, "AI Infrastructure & Tech Earnings", 95.0),
         ("JP", "日本", 35.6762, 139.6503, "日銀金融政策と円相場動向", 88.0),
@@ -172,14 +176,48 @@ def _fallback_trends() -> list[HotspotPoint]:
             lng=lng,
             heat=h,
             headline=title,
-            summary=f"{r} 地区热搜焦点",
-            items=[HotspotItem(title=title, summary="区域实时热门趋势", source="Trends", heat=h)],
+            summary=f"{r} 地区热搜焦点（内置示例）",
+            items=[HotspotItem(title=title, summary="区域热门趋势示例", source="Trends", heat=h)],
+            freshness="sample",
         )
         for c, r, lat, lng, title, h in samples
     ]
 
 
-async def _fetch_yahoo_quote(client: httpx.AsyncClient, symbol: str) -> tuple[float, float] | None:
+# 同时最多 2 个行情请求，避免一次性打出 11 个请求触发限流
+_YAHOO_CONCURRENCY = 2
+
+# (价格, 涨跌幅, 新鲜度, 数据时间)
+Quote = tuple[float, float, str, str]
+
+
+def _parse_price(text: str) -> float | None:
+    try:
+        return float(text.replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+
+
+def _previous_quotes(previous: DashboardResponse | None) -> dict[str, Quote]:
+    """从上一次的结果里取出真实拿到过的行情（不含内置示例）"""
+    result: dict[str, Quote] = {}
+    if previous is None:
+        return result
+    for t in previous.tickers:
+        price = _parse_price(t.price)
+        # 没有 as_of 的是旧版缓存，分不清真假，不沿用
+        if price is None or t.freshness == "sample" or not t.as_of:
+            continue
+        result[t.symbol] = (price, t.change_pct, "stale", t.as_of)
+    return result
+
+
+async def _fetch_yahoo_quote(
+    client: httpx.AsyncClient, symbol: str, sem: asyncio.Semaphore | None = None
+) -> tuple[float, float] | None:
+    if sem is not None:
+        async with sem:
+            return await _fetch_yahoo_quote(client, symbol)
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range=2d"
     try:
         resp = await client.get(url, timeout=7.0)
@@ -196,7 +234,9 @@ async def _fetch_yahoo_quote(client: httpx.AsyncClient, symbol: str) -> tuple[fl
         return None
 
 
-async def _fetch_finance(client: httpx.AsyncClient) -> tuple[list[HotspotPoint], list[MarketTicker]]:
+async def _fetch_finance(
+    client: httpx.AsyncClient, previous: DashboardResponse | None = None
+) -> tuple[list[HotspotPoint], list[MarketTicker]]:
     extra_symbols = [
         {"symbol": "GC=F", "name": "COMEX 黄金", "region_id": "fin-ny", "lat": 40.7128, "lng": -74.0060},
         {"symbol": "CL=F", "name": "WTI 原油", "region_id": "fin-ny", "lat": 40.7128, "lng": -74.0060},
@@ -218,16 +258,30 @@ async def _fetch_finance(client: httpx.AsyncClient) -> tuple[list[HotspotPoint],
     }
 
     all_symbols = [c["symbol"] for c in FINANCE_CENTERS] + [e["symbol"] for e in extra_symbols]
-    results = await asyncio.gather(*[_fetch_yahoo_quote(client, s) for s in all_symbols])
-    quote_map: dict[str, tuple[float, float]] = {}
+    sem = asyncio.Semaphore(_YAHOO_CONCURRENCY)
+    results = await asyncio.gather(*[_fetch_yahoo_quote(client, s, sem) for s in all_symbols])
+    prev_quotes = _previous_quotes(previous)
+    now = _now_iso()
+    quote_map: dict[str, Quote] = {}
+    failed: list[str] = []
     for sym, res in zip(all_symbols, results):
-        quote_map[sym] = res if res is not None else fallback_quotes[sym]
+        if res is not None:
+            quote_map[sym] = (res[0], res[1], "live", now)
+        elif sym in prev_quotes:
+            quote_map[sym] = prev_quotes[sym]
+            failed.append(sym)
+        else:
+            price, pct = fallback_quotes[sym]
+            quote_map[sym] = (price, pct, "sample", "")
+            failed.append(sym)
+    if failed:
+        logger.warning("行情获取失败 %d/%d 个，已沿用上次数据或示例：%s", len(failed), len(all_symbols), ", ".join(failed))
 
     points: list[HotspotPoint] = []
     tickers: list[MarketTicker] = []
 
     for center in FINANCE_CENTERS:
-        price, pct = quote_map[center["symbol"]]
+        price, pct, freshness, as_of = quote_map[center["symbol"]]
         sign = "+" if pct >= 0 else ""
         heat = min(100.0, 55.0 + abs(pct) * 18.0)
         points.append(
@@ -241,7 +295,7 @@ async def _fetch_finance(client: httpx.AsyncClient) -> tuple[list[HotspotPoint],
                 heat=heat,
                 change_pct=pct,
                 headline=f"{center['name']} {price:,.2f} ({sign}{pct:.2f}%)",
-                summary=f"{center['region']} 核心市场实时波动指标",
+                summary=f"{center['region']} 核心市场波动指标",
                 items=[
                     HotspotItem(
                         title=f"{center['name']} 最新点位：{price:,.2f}",
@@ -251,6 +305,8 @@ async def _fetch_finance(client: httpx.AsyncClient) -> tuple[list[HotspotPoint],
                         heat=heat,
                     )
                 ],
+                freshness=freshness,
+                as_of=as_of,
             )
         )
         tickers.append(
@@ -262,11 +318,13 @@ async def _fetch_finance(client: httpx.AsyncClient) -> tuple[list[HotspotPoint],
                 region_id=center["id"],
                 lat=center["lat"],
                 lng=center["lng"],
+                freshness=freshness,
+                as_of=as_of,
             )
         )
 
     for extra in extra_symbols:
-        price, pct = quote_map[extra["symbol"]]
+        price, pct, freshness, as_of = quote_map[extra["symbol"]]
         tickers.append(
             MarketTicker(
                 symbol=extra["symbol"],
@@ -276,6 +334,8 @@ async def _fetch_finance(client: httpx.AsyncClient) -> tuple[list[HotspotPoint],
                 region_id=extra["region_id"],
                 lat=extra["lat"],
                 lng=extra["lng"],
+                freshness=freshness,
+                as_of=as_of,
             )
         )
 
@@ -322,7 +382,7 @@ def _extract_short_tag(title: str, idx: int) -> str:
 
 
 async def _fetch_tech_satellites(
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient, previous: DashboardResponse | None = None
 ) -> tuple[list[SatelliteNode], list[HotspotPoint], list[ArcLink]]:
     hn_items: list[dict[str, Any]] = []
     try:
@@ -339,7 +399,23 @@ async def _fetch_tech_satellites(
     except Exception as exc:
         logger.debug("Hacker News 拉取失败，使用兜底: %s", exc)
 
-    if not hn_items:
+    sat_freshness = "live"
+    sat_as_of = _now_iso()
+    reused_previous = False
+    if not hn_items and previous is not None:
+        prev_sats = [x for x in previous.satellites if x.freshness != "sample" and x.as_of]
+        if prev_sats:
+            # 本次 HN 失败：沿用上次真实拿到的卫星和飞线
+            reused_previous = True
+            sat_freshness = "stale"
+            sat_as_of = prev_sats[0].as_of
+            satellites = [x.model_copy(update={"freshness": "stale", "as_of": sat_as_of}) for x in prev_sats]
+            prev_ids = {x.id for x in prev_sats}
+            arcs = [a for a in previous.arcs if a.source_id in prev_ids]
+
+    if not hn_items and not reused_previous:
+        sat_freshness = "sample"
+        sat_as_of = ""
         hn_items = [
             {"id": 1, "title": "OpenAI & Anthropic Next-Gen Reasoning Agents", "score": 520, "url": "https://news.ycombinator.com"},
             {"id": 2, "title": "NVIDIA Blackwell & TSMC Packaging Capacity Surge", "score": 440, "url": "https://news.ycombinator.com"},
@@ -349,8 +425,9 @@ async def _fetch_tech_satellites(
             {"id": 6, "title": "Google DeepMind Robotics Foundation Model", "score": 290, "url": "https://news.ycombinator.com"},
         ]
 
-    satellites: list[SatelliteNode] = []
-    arcs: list[ArcLink] = []
+    if not reused_previous:
+        satellites = []
+        arcs = []
     total = len(hn_items)
 
     for idx, story in enumerate(hn_items):
@@ -379,6 +456,8 @@ async def _fetch_tech_satellites(
                 primary_lng=primary.lng,
                 primary_region=primary.region,
                 related_regions=regions,
+                freshness=sat_freshness,
+                as_of=sat_as_of,
             )
         )
 
@@ -412,6 +491,8 @@ async def _fetch_tech_satellites(
                 HotspotItem(title=s.title, summary=s.summary, url=s.url, source=s.source, heat=s.heat)
                 for s in satellites[:3]
             ],
+            freshness=sat_freshness,
+            as_of=sat_as_of,
         ),
         HotspotPoint(
             id="tech-sz",
@@ -432,6 +513,7 @@ async def _fetch_tech_satellites(
                     heat=90.0,
                 )
             ],
+            freshness="sample",
         ),
         HotspotPoint(
             id="tech-tw",
@@ -452,33 +534,57 @@ async def _fetch_tech_satellites(
                     heat=88.0,
                 )
             ],
+            freshness="sample",
         ),
     ]
 
     return satellites, tech_hubs, arcs
 
 
-async def fetch_dashboard_data() -> DashboardResponse:
-    """并发抓取三大板块数据，并在需要时调用 AI 翻译"""
+async def fetch_dashboard_data(previous: DashboardResponse | None = None) -> DashboardResponse:
+    """并发抓取三大板块数据，并在需要时调用 AI 翻译。
+
+    previous 是上一次的结果：某个来源这次失败时，优先沿用它里面的真实数据（标记为 stale），
+    只有从没拿到过真实数据时才用内置示例（标记为 sample）。
+    """
     async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True) as client:
         trend_tasks = [_fetch_google_trend_region(client, r) for r in TREND_REGIONS]
         cn_task = _fetch_cn_trends(client)
-        finance_task = _fetch_finance(client)
-        tech_task = _fetch_tech_satellites(client)
+        finance_task = _fetch_finance(client, previous)
+        tech_task = _fetch_tech_satellites(client, previous)
 
         trend_results = await asyncio.gather(*trend_tasks)
         cn_trend, (finance_points, tickers), (satellites, tech_hubs, arcs) = await asyncio.gather(
             cn_task, finance_task, tech_task
         )
 
-    trends_points = [p for p in trend_results if p is not None]
+    prev_by_id = {p.id: p for p in previous.hotspots} if previous is not None else {}
+
+    def _reuse(point_id: str) -> HotspotPoint | None:
+        old = prev_by_id.get(point_id)
+        if old is None or old.freshness == "sample" or not old.as_of:
+            return None
+        return old.model_copy(update={"freshness": "stale"})
+
+    trends_points: list[HotspotPoint] = []
+    for cfg, res in zip(TREND_REGIONS, trend_results):
+        if res is not None:
+            trends_points.append(res)
+        else:
+            old = _reuse(f"trend-{cfg['code'].lower()}")
+            if old is not None:
+                trends_points.append(old)
     if len(trends_points) < 3:
         trends_points = _fallback_trends()
+
+    if cn_trend.freshness == "sample":
+        cn_trend = _reuse("trend-cn") or cn_trend
     trends_points.append(cn_trend)
 
     # 可选 AI 翻译：优先翻译外围科技卫星与部分外文热搜标题
     ai_enabled = bool(settings.ai_api_key)
-    if ai_enabled and satellites:
+    # 沿用的旧卫星上次已经翻译过，只翻译本次新抓到的
+    if ai_enabled and satellites and satellites[0].freshness == "live":
         titles = [s.title for s in satellites]
         translated = await translate_and_summarize(titles)
         if translated:

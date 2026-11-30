@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -20,12 +21,17 @@ scheduler = AsyncIOScheduler()
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    # 启动时先尝试读取磁盘缓存，没有则立即拉取一次
+    # 启动时先读磁盘缓存：没有就立即拉取一次；有但已过期，先用旧的顶上，同时后台刷新
+    startup_task = None
     if store.load_from_disk() is None:
-        await store.refresh()
+        await store.refresh(force=True)
+    elif store.is_outdated():
+        logger.info("磁盘缓存已有 %.0f 分钟，后台刷新中", store.age_seconds / 60)
+        startup_task = asyncio.create_task(store.refresh(force=True))
     scheduler.add_job(
         store.refresh,
         "interval",
+        kwargs={"force": True},
         minutes=settings.refresh_interval_minutes,
         id="refresh_dashboard",
         replace_existing=True,
@@ -36,6 +42,8 @@ async def lifespan(_: FastAPI):
         yield
     finally:
         scheduler.shutdown(wait=False)
+        if startup_task is not None and not startup_task.done():
+            startup_task.cancel()
 
 
 app = FastAPI(

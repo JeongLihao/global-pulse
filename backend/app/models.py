@@ -2,6 +2,8 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 CategoryType = Literal["trends", "finance", "tech"]
+# live：本次抓取成功；stale：本次失败，沿用上次真实数据；sample：从未拿到真实数据，使用内置示例
+Freshness = Literal["live", "stale", "sample"]
 
 
 class HotspotItem(BaseModel):
@@ -29,6 +31,8 @@ class HotspotPoint(BaseModel):
     headline: str
     summary: str = ""
     items: list[HotspotItem] = Field(default_factory=list)
+    freshness: Freshness = "live"
+    as_of: str = ""  # 这份数据实际抓取成功的时间
 
 
 class SatelliteRelatedRegion(BaseModel):
@@ -57,6 +61,8 @@ class SatelliteNode(BaseModel):
     primary_lng: float
     primary_region: str
     related_regions: list[SatelliteRelatedRegion] = Field(default_factory=list)
+    freshness: Freshness = "live"
+    as_of: str = ""
 
 
 class ArcLink(BaseModel):
@@ -82,6 +88,8 @@ class MarketTicker(BaseModel):
     region_id: str
     lat: float
     lng: float
+    freshness: Freshness = "live"
+    as_of: str = ""
 
 
 class DashboardResponse(BaseModel):

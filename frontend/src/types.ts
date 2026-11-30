@@ -1,6 +1,8 @@
 export type CategoryType = "trends" | "finance" | "tech";
 export type CategoryFilter = "all" | CategoryType;
 export type EffectMode = "ultra" | "standard";
+/** live：本次抓取成功；stale：本次失败，沿用上次真实数据；sample：内置示例 */
+export type Freshness = "live" | "stale" | "sample";
 
 export interface HotspotItem {
   title: string;
@@ -23,6 +25,8 @@ export interface HotspotPoint {
   headline: string;
   summary: string;
   items: HotspotItem[];
+  freshness?: Freshness;
+  as_of?: string;
 }
 
 export interface SatelliteRelatedRegion {
@@ -47,6 +51,8 @@ export interface SatelliteNode {
   primary_lng: number;
   primary_region: string;
   related_regions: SatelliteRelatedRegion[];
+  freshness?: Freshness;
+  as_of?: string;
 }
 
 export interface ArcLink {
@@ -68,6 +74,8 @@ export interface MarketTicker {
   region_id: string;
   lat: number;
   lng: number;
+  freshness?: Freshness;
+  as_of?: string;
 }
 
 export interface DashboardResponse {

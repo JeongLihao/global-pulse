@@ -22,6 +22,7 @@ interface TopBarProps {
   onRefresh: () => void;
   updatedAt: string;
   aiEnabled: boolean;
+  notLive: { stale: number; sample: number };
 }
 
 const FILTER_OPTIONS: Array<{
@@ -47,7 +48,15 @@ export function TopBar({
   onRefresh,
   updatedAt,
   aiEnabled,
+  notLive,
 }: TopBarProps) {
+  const notLiveTotal = notLive.stale + notLive.sample;
+  const notLiveHint = [
+    notLive.stale ? `${notLive.stale} 项本次抓取失败，显示上次的真实数据` : "",
+    notLive.sample ? `${notLive.sample} 项从未拿到真实数据，显示内置示例` : "",
+  ]
+    .filter(Boolean)
+    .join("；");
   return (
     <motion.header
       initial={{ y: -24, opacity: 0 }}
@@ -74,8 +83,20 @@ export function TopBar({
               </span>
             )}
           </div>
-          <p className="text-[11px] text-slate-400">
-            更新于 {updatedAt || "加载中..."}
+          <p className="flex items-center gap-1.5 text-[11px] text-slate-400">
+            <span>更新于 {updatedAt || "加载中..."}</span>
+            {notLiveTotal > 0 && (
+              <span
+                title={notLiveHint}
+                className={`rounded border px-1 py-px text-[10px] ${
+                  notLive.sample
+                    ? "bg-rose-500/15 text-rose-300 border-rose-400/30"
+                    : "bg-amber-500/15 text-amber-300 border-amber-400/30"
+                }`}
+              >
+                {notLiveTotal} 项非实时
+              </span>
+            )}
           </p>
         </div>
       </div>

@@ -6,6 +6,10 @@ import { GlobeScene } from "./components/GlobeScene";
 import { HotspotListPanel } from "./components/HotspotListPanel";
 import { MarketTickerBar } from "./components/MarketTickerBar";
 import { TopBar } from "./components/TopBar";
+import { countNotLive } from "./utils/freshness";
+
+// 后端每 15 分钟自动刷新一次，前端每 2 分钟取一次最新结果（只读缓存，不会触发抓取）
+const DASHBOARD_POLL_MS = 2 * 60 * 1000;
 import type {
   CategoryFilter,
   DashboardResponse,
@@ -51,7 +55,8 @@ export function App() {
       const res = await fetch("/api/dashboard");
       if (!res.ok) throw new Error("API 响应异常");
       const json: DashboardResponse = await res.json();
-      setData(json);
+      // 内容没变就不替换，避免地球场景无谓重建
+      setData((prev) => (prev && prev.updated_at === json.updated_at ? prev : json));
     } catch (err) {
       console.error("获取全球热点失败:", err);
     }
@@ -59,7 +64,11 @@ export function App() {
 
   useEffect(() => {
     loadDashboard();
-    return () => clearTimers();
+    const poll = window.setInterval(loadDashboard, DASHBOARD_POLL_MS);
+    return () => {
+      window.clearInterval(poll);
+      clearTimers();
+    };
   }, [loadDashboard]);
 
   const handleRefresh = async () => {
@@ -68,7 +77,7 @@ export function App() {
       const res = await fetch("/api/refresh", { method: "POST" });
       if (res.ok) {
         const json: DashboardResponse = await res.json();
-        setData(json);
+        setData((prev) => (prev && prev.updated_at === json.updated_at ? prev : json));
       }
     } finally {
       setIsRefreshing(false);
@@ -253,6 +262,8 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [cruiseMode, data, filteredHotspots, visibleSatellites, activeCity]);
 
+  const notLive = useMemo(() => countNotLive(data), [data]);
+
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#0d1117]">
       <TopBar
@@ -270,6 +281,7 @@ export function App() {
         onRefresh={handleRefresh}
         updatedAt={data?.updated_at ?? ""}
         aiEnabled={data?.ai_enabled ?? false}
+        notLive={notLive}
       />
 
       {activeCity ? (

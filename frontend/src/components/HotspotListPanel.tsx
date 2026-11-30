@@ -2,6 +2,7 @@ import { useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { ChevronDown, ChevronUp, Flame, MapPin } from "lucide-react";
 import type { HotspotPoint } from "../types";
+import { FRESHNESS_BADGE, freshnessHint, freshnessLabel } from "../utils/freshness";
 
 interface HotspotListPanelProps {
   hotspots: HotspotPoint[];
@@ -52,6 +53,7 @@ export function HotspotListPanel({ hotspots, onSelectHotspot }: HotspotListPanel
               <button
                 key={hp.id}
                 onClick={() => onSelectHotspot(hp)}
+                title={freshnessHint(hp.freshness, hp.as_of) ?? undefined}
                 className="flex w-full items-start gap-2 rounded-xl px-2.5 py-2 text-left hover:bg-slate-800/75 transition-colors cursor-pointer"
               >
                 <span className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${DOT_COLOR[hp.category]}`} />
@@ -61,8 +63,15 @@ export function HotspotListPanel({ hotspots, onSelectHotspot }: HotspotListPanel
                       <MapPin className="h-2.5 w-2.5 text-slate-500 shrink-0" />
                       {hp.region}
                     </span>
-                    <span className="text-[10px] font-mono text-slate-500">
-                      {Math.round(hp.heat)}
+                    <span className="flex items-center gap-1.5 shrink-0">
+                      {hp.freshness && hp.freshness !== "live" && (
+                        <span className={`rounded border px-1 py-px text-[10px] ${FRESHNESS_BADGE[hp.freshness]}`}>
+                          {freshnessLabel(hp.freshness, hp.as_of)}
+                        </span>
+                      )}
+                      <span className="text-[10px] font-mono text-slate-500">
+                        {Math.round(hp.heat)}
+                      </span>
                     </span>
                   </div>
                   <p className="truncate text-xs text-slate-400 mt-0.5">{hp.headline}</p>
