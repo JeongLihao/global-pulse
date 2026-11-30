@@ -212,6 +212,56 @@ def _previous_quotes(previous: DashboardResponse | None) -> dict[str, Quote]:
     return result
 
 
+# 主行情源：东方财富，一个请求拿全部指数、黄金、原油
+_EASTMONEY_SECIDS = {
+    "^GSPC": "100.SPX",
+    "^IXIC": "100.NDX",  # 东方财富的 NDX 是纳斯达克综合指数（NDX100 才是纳指 100）
+    "^FTSE": "100.FTSE",
+    "^GDAXI": "100.GDAXI",
+    "^N225": "100.N225",
+    "^HSI": "100.HSI",
+    "000001.SS": "1.000001",
+    "^STI": "100.STI",
+    "GC=F": "101.GC00Y",
+    "CL=F": "102.CL00Y",
+}
+
+
+async def _fetch_eastmoney_quotes(client: httpx.AsyncClient) -> dict[str, tuple[float, float]]:
+    """返回 {Yahoo 代码: (价格, 涨跌幅%)}，拿不到的不在结果里"""
+    url = "https://push2.eastmoney.com/api/qt/ulist.np/get"
+    params = {"fltt": "2", "fields": "f12,f2,f3", "secids": ",".join(_EASTMONEY_SECIDS.values())}
+    code_to_symbol = {secid.split(".", 1)[1]: sym for sym, secid in _EASTMONEY_SECIDS.items()}
+    result: dict[str, tuple[float, float]] = {}
+    try:
+        resp = await client.get(url, params=params, timeout=8.0)
+        resp.raise_for_status()
+        for row in (resp.json().get("data") or {}).get("diff") or []:
+            sym = code_to_symbol.get(str(row.get("f12")))
+            price, pct = row.get("f2"), row.get("f3")
+            # 停牌或无数据时东方财富返回 "-"
+            if sym and isinstance(price, (int, float)) and price > 0 and isinstance(pct, (int, float)):
+                result[sym] = (float(price), round(float(pct), 2))
+    except Exception as exc:
+        logger.warning("东方财富行情获取失败: %s", exc)
+    return result
+
+
+async def _fetch_coinbase_btc(client: httpx.AsyncClient) -> tuple[float, float] | None:
+    """比特币：Coinbase 24 小时统计，涨跌幅按 24 小时前开盘价计算"""
+    try:
+        resp = await client.get("https://api.exchange.coinbase.com/products/BTC-USD/stats", timeout=7.0)
+        resp.raise_for_status()
+        data = resp.json()
+        last, open_ = float(data["last"]), float(data["open"])
+        if last <= 0 or open_ <= 0:
+            return None
+        return last, round((last - open_) / open_ * 100.0, 2)
+    except Exception as exc:
+        logger.warning("Coinbase 比特币行情获取失败: %s", exc)
+        return None
+
+
 async def _fetch_yahoo_quote(
     client: httpx.AsyncClient, symbol: str, sem: asyncio.Semaphore | None = None
 ) -> tuple[float, float] | None:
@@ -258,8 +308,19 @@ async def _fetch_finance(
     }
 
     all_symbols = [c["symbol"] for c in FINANCE_CENTERS] + [e["symbol"] for e in extra_symbols]
-    sem = asyncio.Semaphore(_YAHOO_CONCURRENCY)
-    results = await asyncio.gather(*[_fetch_yahoo_quote(client, s, sem) for s in all_symbols])
+    em_quotes, btc = await asyncio.gather(_fetch_eastmoney_quotes(client), _fetch_coinbase_btc(client))
+    primary: dict[str, tuple[float, float]] = dict(em_quotes)
+    if btc is not None:
+        primary["BTC-USD"] = btc
+    # 主源没拿到的再用 Yahoo 补（Yahoo 经常 429，只作备用）
+    missing = [s for s in all_symbols if s not in primary]
+    if missing:
+        sem = asyncio.Semaphore(_YAHOO_CONCURRENCY)
+        backups = await asyncio.gather(*[_fetch_yahoo_quote(client, s, sem) for s in missing])
+        for sym, res in zip(missing, backups):
+            if res is not None:
+                primary[sym] = res
+    results = [primary.get(s) for s in all_symbols]
     prev_quotes = _previous_quotes(previous)
     now = _now_iso()
     quote_map: dict[str, Quote] = {}
@@ -300,8 +361,8 @@ async def _fetch_finance(
                     HotspotItem(
                         title=f"{center['name']} 最新点位：{price:,.2f}",
                         summary=f"日内涨跌幅：{sign}{pct:.2f}%",
-                        url=f"https://finance.yahoo.com/quote/{center['symbol']}",
-                        source="全球金融行情",
+                        url=f"https://quote.eastmoney.com/unify/r/{_EASTMONEY_SECIDS[center['symbol']]}",
+                        source="东方财富行情",
                         heat=heat,
                     )
                 ],
